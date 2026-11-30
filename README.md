@@ -405,6 +405,8 @@ These are read when the proxy is serving cached data and when it is responding t
 
 ### Notes for custom proxy authors
 
+This proxy code is a "reference" implementation. Should you wish to create your own proxy that is compatible with the Solcast Solar Home Assistant integration then note the following.
+
 - The integration treats `x-proxy-next-attempt-at` as the authoritative retry schedule while a resource is retrying.
 - `x-proxy-halted` is a hard stop: once it is true, the integration should stop queueing retries for that resource.
 - `x-proxy-give-up` is not the same as a permanent halt; it tells the integration a retry cycle exhausted but the resource may recover on the next cycle.
