@@ -1,5 +1,5 @@
 const PROXY_NAME = "solcast-proxy";
-const PROXY_VERSION = "cloudflare-do-js-1.8";
+const PROXY_VERSION = "cloudflare-do-js-1.9";
 const DO_ROUTE_PREFIX = "/_do";
 const BASE_TICK_CRON = "* * * * *";
 
@@ -394,10 +394,10 @@ function parseTimezoneParts(d, timezone) {
     };
 }
 
-function validateRequiredTimezone(env, mode) {
+function validateRequiredTimezone(env, mode, requirement = `SCHEDULE_MODE=${mode}`) {
     const timezone = String(env.TIMEZONE || "").trim();
     if (!timezone) {
-        throw new Error(`TIMEZONE is required when SCHEDULE_MODE=${mode}`);
+        throw new Error(`TIMEZONE is required when ${requirement}`);
     }
 
     // Throws RangeError for unknown time zone identifiers.
@@ -726,10 +726,44 @@ function applyExceptions(minutes, dayUtc, exceptionItems) {
     return [...scheduled];
 }
 
+function applyLocalExceptions(minutes, dayUtc, exceptionItems, timezone) {
+    const scheduled = new Set(minutes);
+    const dayStartMs = Date.parse(`${dayUtc}T00:00:00Z`);
+    const previousDayUtc = dayUtcString(new Date(dayStartMs - 86400000));
+    for (const raw of exceptionItems) {
+        const dated = /^(\d{4}-\d{2}-\d{2})T((?:[01]\d|2[0-3]):[0-5]\d)(?::[0-5]\d(?:\.\d{1,3})?)?$/.exec(raw);
+        const minute = hhmmToMinuteOfDay(dated ? dated[2] : raw);
+        if (minute === null) {
+            continue;
+        }
+        const scheduledLocalDays = new Set();
+        const matchingSeconds = [
+            ...localMinuteMatchesUtcDay(previousDayUtc, timezone, minute).map((second) => second - 86400),
+            ...localMinuteMatchesUtcDay(dayUtc, timezone, minute),
+        ];
+        for (const second of matchingSeconds) {
+            const local = parseTimezoneParts(new Date(dayStartMs + second * 1000), timezone);
+            const localDay = `${local.year}-${String(local.month).padStart(2, "0")}-${String(local.day).padStart(2, "0")}`;
+            if ((dated && localDay !== dated[1]) || scheduledLocalDays.has(localDay)) {
+                continue;
+            }
+            scheduledLocalDays.add(localDay);
+            if (second >= 0) {
+                scheduled.add(second / 60);
+            }
+        }
+    }
+    return [...scheduled];
+}
+
 function buildForecastTimes(dayUtc, env) {
     const mode = String(env.SCHEDULE_MODE || DEFAULT_MODE).toLowerCase();
     const divisions = parseNumber(env.UPDATE_DIVISIONS, DEFAULT_DIVISIONS);
-    const exceptions = parseExceptions(env.SCHEDULE_EXCEPTIONS_UTC);
+    const exceptionsUtc = parseExceptions(env.SCHEDULE_EXCEPTIONS_UTC);
+    const localExceptions = parseExceptions(env.SCHEDULE_EXCEPTIONS_LOCAL_TZ);
+    const localTimezone = localExceptions.length
+        ? validateRequiredTimezone(env, mode, "SCHEDULE_EXCEPTIONS_LOCAL_TZ is configured")
+        : null;
 
     if (mode === "daylight" || mode === "all_day") {
         validateRequiredTimezone(env, mode);
@@ -765,7 +799,11 @@ function buildForecastTimes(dayUtc, env) {
     }
 
     baseMinutes = uniqueSortedMinutes(baseMinutes);
-    const scheduledMinutes = uniqueSortedMinutes(applyExceptions(baseMinutes, dayUtc, exceptions));
+    let scheduledMinutes = applyExceptions(baseMinutes, dayUtc, exceptionsUtc);
+    if (localTimezone) {
+        scheduledMinutes = applyLocalExceptions(scheduledMinutes, dayUtc, localExceptions, localTimezone);
+    }
+    scheduledMinutes = uniqueSortedMinutes(scheduledMinutes);
     return uniqueSortedSeconds(scheduledMinutes.map((m) => m * 60));
 }
 
@@ -801,6 +839,7 @@ function scheduleConfigKey(env) {
         forecastCrons: String(env.FORECAST_CRONS || DEFAULT_FORECAST_CRONS),
         actualsCrons: String(env.ACTUALS_CRONS || DEFAULT_ACTUALS_CRONS),
         exceptionsUtc: String(env.SCHEDULE_EXCEPTIONS_UTC || "[]"),
+        exceptionsLocalTz: String(env.SCHEDULE_EXCEPTIONS_LOCAL_TZ || "[]"),
         latitude: String(env.LATITUDE || ""),
         longitude: String(env.LONGITUDE || ""),
         timezone: String(env.TIMEZONE || DEFAULT_TIMEZONE),
@@ -831,7 +870,8 @@ function defaultState() {
             actualsDone: [],
             nextForecastAt: null,
             nextActualsAt: null,
-            exceptions: [],
+            exceptionsUtc: [],
+            exceptionsLocalTz: [],
             configKey: null,
         },
         telemetry: {
@@ -972,6 +1012,8 @@ export class ProxyCoordinator {
         if (!data.schedule) {
             data.schedule = defaultState().schedule;
         }
+        data.schedule.exceptionsUtc ??= data.schedule.exceptions ?? [];
+        delete data.schedule.exceptions;
         if (!data.retry || typeof data.retry !== "object") {
             data.retry = newRetryState();
         }
@@ -1522,7 +1564,8 @@ export class ProxyCoordinator {
             actualsDone,
             nextForecastAt: null,
             nextActualsAt: null,
-            exceptions: parseExceptions(this.env.SCHEDULE_EXCEPTIONS_UTC),
+            exceptionsUtc: parseExceptions(this.env.SCHEDULE_EXCEPTIONS_UTC),
+            exceptionsLocalTz: parseExceptions(this.env.SCHEDULE_EXCEPTIONS_LOCAL_TZ),
             configKey,
         };
 
@@ -1537,7 +1580,8 @@ export class ProxyCoordinator {
             timezone,
             forecastTimesUtc: data.schedule.forecastTimesUtc,
             actualsTimesUtc: data.schedule.actualsTimesUtc,
-            exceptions: data.schedule.exceptions,
+            exceptionsUtc: data.schedule.exceptionsUtc,
+            exceptionsLocalTz: data.schedule.exceptionsLocalTz,
         });
 
         await this.save(data);
@@ -1699,7 +1743,8 @@ export class ProxyCoordinator {
             actualsDone: publicActualsDone,
             nextForecastAt: data.schedule.nextForecastAt,
             nextActualsAt: data.schedule.nextActualsAt,
-            exceptions: data.schedule.exceptions,
+            exceptionsUtc: data.schedule.exceptionsUtc,
+            exceptionsLocalTz: data.schedule.exceptionsLocalTz,
         };
         return jsonResponse({
             proxy: {

@@ -106,12 +106,38 @@ for (const { name, previousSecond, history, seconds, expectedSamples, expectedCo
     });
 }
 
-for (const { name, exceptions, additional } of [
+for (const field of ["exceptions", "exceptionsUtc"]) {
+    test(`UTC exception metadata preserves compatibility with stored ${field}`, async (t) => {
+        const h = await harness(t, { SCHEDULE_EXCEPTIONS_UTC: '["07:40"]' });
+        const stored = structuredClone(await h.coordinator.load());
+        const builtAt = stored.schedule.builtAt;
+        delete stored.schedule.exceptionsUtc;
+        stored.schedule[field] = ["07:40"];
+        await h.coordinator.save(stored);
+        h.reload();
+
+        const response = await h.request("/proxy_status");
+        assert.equal(response.status, 200);
+        const { schedule } = await response.json();
+        assert.deepEqual(schedule.exceptionsUtc, ["07:40"]);
+        assert.equal(Object.hasOwn(schedule, "exceptions"), false);
+        assert.equal(schedule.builtAt, builtAt);
+        const data = await h.coordinator.load();
+        assert.deepEqual(data.schedule.exceptionsUtc, ["07:40"]);
+        assert.equal(Object.hasOwn(data.schedule, "exceptions"), false);
+        await h.coordinator.save(data);
+        h.reload();
+        assert.deepEqual((await h.coordinator.load()).schedule.exceptionsUtc, ["07:40"]);
+    });
+}
+
+for (const { name, exceptions, localExceptions = "[]", additional } of [
     { name: "no exceptions", exceptions: "[]", additional: [] },
     { name: "JSON daily exceptions", exceptions: '["07:40","07:40","07:29"]', additional: ["07:40"] },
     { name: "CSV daily exceptions", exceptions: "07:40,07:29,07:40", additional: ["07:40"] },
     { name: "date-specific exceptions", exceptions: '["2026-11-22T07:40:00Z","2026-11-23T08:40:00Z"]', additional: ["07:40"] },
     { name: "outside daylight", exceptions: '["12:40"]', additional: ["12:40"] },
+    { name: "combined UTC and local exceptions", exceptions: '["08:40"]', localExceptions: '["18:40","18:29"]', additional: ["07:40", "08:40"] },
 ]) {
     test(`daylight schedule uses eight intervals plus ${name}`, async (t) => {
         const h = await harness(t, {
@@ -122,6 +148,7 @@ for (const { name, exceptions, additional } of [
         const previous = await h.coordinator.rebuildScheduleIfNeeded();
         const actualsSeconds = previous.schedule.actualsTimesSecondOfDay;
         h.coordinator.env.SCHEDULE_EXCEPTIONS_UTC = exceptions;
+        h.coordinator.env.SCHEDULE_EXCEPTIONS_LOCAL_TZ = localExceptions;
         h.reload();
         const data = await h.coordinator.rebuildScheduleIfNeeded();
         assert.deepEqual(data.schedule.forecastTimesUtc, [
@@ -130,6 +157,47 @@ for (const { name, exceptions, additional } of [
         assert.deepEqual(data.schedule.actualsTimesSecondOfDay, actualsSeconds);
     });
 }
+
+for (const { name, day, timezone, local, utc = "[]", expected } of [
+    { name: "summer DST and UTC deduplication", day: "2026-11-22", timezone: "Australia/Melbourne", local: '["18:40","18:40","11:00"]', utc: '["07:40"]', expected: ["00:00", "07:40"] },
+    { name: "winter standard time", day: "2026-06-14", timezone: "Australia/Melbourne", local: '["18:40"]', expected: ["00:00", "08:40"] },
+    { name: "daily local midnight crosses UTC date", day: "2026-11-22", timezone: "Australia/Melbourne", local: "00:20,18:40", expected: ["00:00", "07:40", "13:20"] },
+    { name: "date-specific local timestamp", day: "2026-11-22", timezone: "Australia/Melbourne", local: '["2026-11-23T00:20:00","2026-11-24T00:20:00"]', expected: ["00:00", "13:20"] },
+    { name: "negative offset crosses UTC date", day: "2026-11-23", timezone: "America/New_York", local: '["2026-11-22T23:20:00"]', expected: ["00:00", "04:20"] },
+    { name: "nonexistent spring time", day: "2026-03-08", timezone: "America/New_York", local: '["02:30"]', expected: ["00:00"] },
+    { name: "first occurrence of repeated autumn time", day: "2026-11-01", timezone: "America/New_York", local: '["01:30","2026-11-01T01:30:00"]', expected: ["00:00", "05:30"] },
+    { name: "first occurrence before UTC midnight", day: "2026-10-24", timezone: "Antarctica/Troll", local: '["01:30"]', expected: ["00:00", "23:30"] },
+    { name: "second occurrence after UTC midnight is omitted", day: "2026-10-25", timezone: "Antarctica/Troll", local: '["01:30","2026-10-25T01:30:00"]', expected: ["00:00"] },
+    { name: "invalid local entries", day: "2026-11-22", timezone: "Australia/Melbourne", local: '["25:00","bad","2026-02-30T18:40:00","2026-11-22T18:40:00Z"]', expected: ["00:00"] },
+]) {
+    test(`local timezone exceptions handle ${name}`, async (t) => {
+        const h = await harness(t, { FORECAST_CRONS: "0 0 * * *", TIMEZONE: timezone });
+        t.mock.timers.setTime(Date.parse(`${day}T00:00:00Z`));
+        await h.coordinator.rebuildScheduleIfNeeded();
+        h.coordinator.env.SCHEDULE_EXCEPTIONS_LOCAL_TZ = local;
+        h.coordinator.env.SCHEDULE_EXCEPTIONS_UTC = utc;
+        h.reload();
+        const data = await h.coordinator.rebuildScheduleIfNeeded();
+        assert.deepEqual(data.schedule.forecastTimesUtc, expected);
+        assert.deepEqual(data.schedule.actualsTimesUtc, []);
+        const headers = (await h.request("/schedule")).headers;
+        assert.equal(headers.get("x-proxy-forecast-times-utc"), expected.join(","));
+    });
+}
+
+for (const { name, timezone, exceptions, error } of [
+    { name: "missing timezone", timezone: "", exceptions: '["18:40"]', error: /TIMEZONE is required when SCHEDULE_EXCEPTIONS_LOCAL_TZ is configured/ },
+    { name: "invalid timezone", timezone: "Invalid/Timezone", exceptions: '["18:40"]', error: RangeError },
+]) {
+    test(`local timezone exceptions reject ${name}`, async (t) => {
+        await assert.rejects(harness(t, { TIMEZONE: timezone, SCHEDULE_EXCEPTIONS_LOCAL_TZ: exceptions }), error);
+    });
+}
+
+test("empty local timezone exceptions do not require a timezone in cron mode", async (t) => {
+    const h = await harness(t, { FORECAST_CRONS: "0 0 * * *", SCHEDULE_EXCEPTIONS_LOCAL_TZ: "[]" });
+    assert.deepEqual((await h.coordinator.load()).schedule.forecastTimesUtc, ["00:00"]);
+});
 
 for (const mode of ["daylight", "all_day"]) {
     test(`${mode} actuals collect in the advertised minute before the proxy-follow read`, async (t) => {

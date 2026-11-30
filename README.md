@@ -79,8 +79,9 @@ Keep the integration's existing sites, usage, forecasts and other cache files, a
 - `FORECAST_CRONS`, `ACTUALS_CRONS`: semicolon-separated cron list (used in `cron` mode).
 - `UPDATE_DIVISIONS`: number of forecast slots for `daylight`/`all_day`.
 - `SCHEDULE_EXCEPTIONS_UTC`: JSON array or CSV of additional forecast collection times in UTC, in any schedule mode. `HH:MM` entries repeat daily; full ISO timestamps apply only on their UTC date. Duplicate times are collected once, and the estimated-actuals schedule is unchanged. For example, `SCHEDULE_EXCEPTIONS_UTC = '["07:40"]'` adds a forecast collection at 07:40 UTC, even outside daylight hours. Each additional time uses extra upstream quota per registered key/site pair.
+- `SCHEDULE_EXCEPTIONS_LOCAL_TZ`: JSON array or CSV of additional forecast collection times in `TIMEZONE`, which must be configured when this list is nonempty, including in `cron` mode. `HH:MM` entries repeat daily; local ISO timestamps without an offset or `Z` (for example, `2026-12-01T18:40:00`) apply only on their local date. Times are converted to UTC using that date's DST offset and rounded down to whole minutes. On a backward clock change only the first occurrence is used; times skipped by a forward clock change are omitted. Converted slots are combined with `SCHEDULE_EXCEPTIONS_UTC` and the base forecast schedule, then deduplicated. For example, `SCHEDULE_EXCEPTIONS_LOCAL_TZ = '["18:40"]'` with `TIMEZONE = "Australia/Melbourne"` adds 07:40 UTC in summer or 08:40 UTC in winter.
 - `ENABLE_ESTIMATED_ACTUALS`: `true`/`false` toggle for scheduled estimated-actuals fetching (default: `false`).
-- `LATITUDE`, `LONGITUDE`, `TIMEZONE`: required for `daylight`/`all_day`.
+- `LATITUDE`, `LONGITUDE`, `TIMEZONE`: required for `daylight`/`all_day`. `TIMEZONE` is also required for nonempty `SCHEDULE_EXCEPTIONS_LOCAL_TZ` in any mode.
 - `ACTUALS_DELAY`: minutes after local midnight baseline for actuals in `daylight`/`all_day` (mimicks the HA integration advanced option `estimated_actuals_fetch_delay`).
 - `POLL_DELAY_SECONDS`: fixed follow delay in `cron` mode; configured/default reference for adaptive modes.
 - `POLL_DELAY_MIN_SECONDS`: adaptive floor delay for `daylight`/`all_day` polling advice.
@@ -91,9 +92,9 @@ Keep the integration's existing sites, usage, forecasts and other cache files, a
 
 It may be that you have "exceptions" to the auto-update daylight or all day update times, and if you are using the Home Assistant Solcast Solar integration then these will be configured using an automation to perform a "forced" update. This is not the way that this proxy expects an exception to that scheduling to occur.
 
-Additional updates must be specified using the `SCHEDULE_EXCEPTIONS_UTC` runtime control in this proxy, which will cause the integration to fetch an update just after that specific time. In contrast, a forced update will only get the most recently acquired cached update, and will work, just will not cause an actual Solcast update to occur.
+Additional updates must be specified using the `SCHEDULE_EXCEPTIONS_UTC` or `SCHEDULE_EXCEPTIONS_LOCAL_TZ` runtime controls in this proxy, which will cause the integration to fetch an update just after that specific time. In contrast, a forced update will only get the most recently acquired cached update, and will work, just will not cause an actual Solcast update to occur.
 
-When a `SCHEDULE_EXCEPTIONS_UTC` set of additional updates is configured then these will be handled by the integration auto-update feature.
+When either set of additional updates is configured then these will be handled by the integration auto-update feature.
 
 ## Endpoints
 
@@ -166,7 +167,10 @@ UPDATE_DIVISIONS = "9"
 # Additional forecasts: JSON array or comma-separated HH:MM or full ISO timestamps in UTC
 SCHEDULE_EXCEPTIONS_UTC = '["07:40"]'
 
-# Required for daylight and all_day modes
+# Additional forecasts in TIMEZONE: JSON array or CSV of HH:MM or local ISO timestamps without an offset
+SCHEDULE_EXCEPTIONS_LOCAL_TZ = '[]'
+
+# Required for daylight/all_day modes and nonempty SCHEDULE_EXCEPTIONS_LOCAL_TZ
 LATITUDE = "-33.856784"
 LONGITUDE = "151.215297"
 TIMEZONE = "Australia/Sydney"
