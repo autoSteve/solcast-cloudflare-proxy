@@ -19,7 +19,7 @@ jobs:
       - name: Build release archive
         run: |
           archive_name="solcast-cloudflare-proxy-${RELEASE_TAG//\//-}.zip"
-          zip "$archive_name" proxy_cloudflare.js README.md wrangler.toml LICENSE
+          zip "$archive_name" proxy_cloudflare.js README.md Dockerfile compose.yaml run_proxy_js.py LICENSE
           printf 'ARCHIVE_NAME=%s\n' "$archive_name" >> "$GITHUB_ENV"
       - name: Upload release archive
         env:
