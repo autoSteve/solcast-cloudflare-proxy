@@ -90,6 +90,8 @@ Keep the integration's existing sites, usage, forecasts and other cache files, a
 
 ## Forced updates
 
+In proxy mode, the Home Assistant Solcast Solar integration accepts both `update_forecasts` and `force_update_forecasts` regardless of its local auto-update setting. Both are treated as manual forced refreshes of the proxy cache.
+
 It may be that you have "exceptions" to the auto-update daylight or all day update times, and if you are using the Home Assistant Solcast Solar integration then these will be configured using an automation to perform a "forced" update. This is not the way that this proxy expects an exception to that scheduling to occur.
 
 Additional updates must be specified using the `SCHEDULE_EXCEPTIONS_UTC` or `SCHEDULE_EXCEPTIONS_LOCAL_TZ` runtime controls in this proxy, which will cause the integration to fetch an update just after that specific time. In contrast, a forced update will only get the most recently acquired cached update, and will work, just will not cause an actual Solcast update to occur.
