@@ -48,7 +48,7 @@ An alternative Docker deployment is also templated in this repository. Set up th
   - `cron`, fetching updates at specific times of the UTC-based day.
   - `daylight`, dividing sunrise-to-sunset into `UPDATE_DIVISIONS` equal intervals and fetching at the start of each interval. The first update is at sunrise; the last is one interval before sunset, closely matching the Home Assistant integration's interval approach, but rounded to whole minutes.
   - `all_day`, spreading updates over 24 hours, with optional additional updates at specific times.
-- A schedule for the day ahead, rebuit on startup and the first cron tick of the new UTC day.
+- A schedule for the day ahead, rebuilt on startup and the first cron tick of the new UTC day.
 - Discovery-backed site registration and stale-site cleanup. "Bootstraping" the proxy is by way of requesting rooftop sites for an API key or keys.
 - Forecast collection is always scheduled; estimated-actuals collection is optional and disabled by default.
 - Home Assistant integration retry model is lock-step: one retryable failure puts participating resources into coordinated retry where they follow the proxy retry delay advice.
