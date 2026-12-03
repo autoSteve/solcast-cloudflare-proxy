@@ -983,6 +983,7 @@ export class ProxyCoordinator {
         this.state = state;
         this.env = env;
         this.cache = null;
+        this.collectionPromise = null;
     }
 
     async load() {
@@ -1327,22 +1328,54 @@ export class ProxyCoordinator {
         return { resource, success: false, retryable, is429, retryAfterSeconds };
     }
 
-    async runCollectionCycle(kindFilter = null) {
+    async runCollectionCycle(kindFilter = null, resourceIds = null) {
+        if (this.collectionPromise) {
+            await this.collectionPromise;
+            return this.runCollectionCycle(kindFilter, resourceIds);
+        }
+        this.collectionPromise = this.performCollectionCycle(kindFilter, resourceIds);
+        try {
+            return await this.collectionPromise;
+        } finally {
+            this.collectionPromise = null;
+        }
+    }
+
+    async performCollectionCycle(kindFilter, resourceIds) {
         const data = await this.load();
         await this.expireInactiveSites(data);
         const retry = data.retry && typeof data.retry === "object" ? { ...data.retry } : newRetryState();
+        if (resourceIds && retry.active) {
+            return { attempted: 0, succeeded: 0 };
+        }
 
         const kinds = new Set(retry.active ? (retry.kinds || []) : []);
         if (kindFilter) {
             kinds.add(kindFilter);
         }
+        if (resourceIds) {
+            for (const rid of resourceIds) {
+                if (data.resources[rid]) {
+                    kinds.add(data.resources[rid].kind);
+                }
+            }
+        }
+        const scope = resourceIds || (retry.active ? retry.resource_ids : null);
+        const selected = (rid, raw) => kinds.has(raw.kind) && (!scope || scope.includes(rid));
 
         const resources = Object.entries(data.resources)
-            .filter(([, raw]) => kinds.has(raw.kind))
+            .filter(([rid, raw]) => selected(rid, raw) && (!resourceIds || (!raw.bootstrap_attempted && !raw.fetched_at)))
             .map(([rid, raw]) => ({ rid, resource: { ...raw } }));
 
         if (!resources.length) {
             return { attempted: 0, succeeded: 0 };
+        }
+        if (resourceIds) {
+            for (const entry of resources) {
+                entry.resource.bootstrap_attempted = true;
+                data.resources[entry.rid].bootstrap_attempted = true;
+            }
+            await this.save(data);
         }
 
         const now = nowUtc();
@@ -1386,7 +1419,7 @@ export class ProxyCoordinator {
             const previousAttempts = Number(retry.attempts || 0);
             data.retry = newRetryState();
             for (const [rid, raw] of Object.entries(data.resources)) {
-                if (!kinds.has(raw.kind)) {
+                if (!selected(rid, raw)) {
                     continue;
                 }
                 raw.retrying = false;
@@ -1405,13 +1438,16 @@ export class ProxyCoordinator {
         } else if (anyRetryable) {
             retry.active = true;
             retry.kinds = [...kinds].sort();
+            if (scope) {
+                retry.resource_ids = scope;
+            }
             retry.attempts = Number(retry.attempts || 0) + 1;
             retry.last_status = any429 ? 429 : 502;
 
             if (retry.attempts >= maxAttempts) {
                 data.retry = newRetryState();
                 for (const [rid, raw] of Object.entries(data.resources)) {
-                    if (!kinds.has(raw.kind)) {
+                    if (!selected(rid, raw)) {
                         continue;
                     }
                     raw.retrying = false;
@@ -1430,7 +1466,7 @@ export class ProxyCoordinator {
                 const nextRetry = nextRetryAt(now, retry.attempts, backoffSeconds, minRetryAfterSeconds);
                 retry.next_attempt_at = iso(nextRetry);
                 for (const [rid, raw] of Object.entries(data.resources)) {
-                    if (!kinds.has(raw.kind) || raw.halted) {
+                    if (!selected(rid, raw) || raw.halted) {
                         continue;
                     }
                     raw.retrying = true;
@@ -1476,7 +1512,8 @@ export class ProxyCoordinator {
     }
 
     resourceHeaders(resource, retryState) {
-        const retrying = hasKindRetry(retryState, resource.kind);
+        const retrying = hasKindRetry(retryState, resource.kind)
+            && (!retryState.resource_ids || retryState.resource_ids.includes(resourceId(resource.api_key, resource.site, resource.kind)));
         const upstreamStatus = retrying ? Number(retryState.last_status || 0) : Number(resource.status || 0);
         return {
             "x-proxy-consecutive-failures": String(resource.consecutive_failures || 0),
@@ -1498,6 +1535,7 @@ export class ProxyCoordinator {
         const fmt = query.get("format") || "json";
         const hours = Number(query.get("hours") || "0");
         const force = query.has("force") && parseBool(query.get("force") || "true");
+        const bootstrap = query.has("bootstrap") && parseBool(query.get("bootstrap") || "true");
 
         const data = await this.rebuildScheduleIfNeeded(nowUtc());
         const baseHeaders = scheduleHeaders(this.env, data.schedule, pollingAdvice(this.env, data.telemetry));
@@ -1555,6 +1593,14 @@ export class ProxyCoordinator {
             }
             stateData.account_last_requested_at[apiKey] = requestedAt;
             await this.save(stateData);
+        }
+
+        if (bootstrap && !force) {
+            await this.runCollectionCycle(null, [rid]);
+            if (stateData.retired_api_keys.includes(apiKey)) {
+                return jsonResponse({ error: "API key has been replaced" }, 403, baseHeaders);
+            }
+            resource = stateData.resources[rid];
         }
 
         const cached = force && !resource.payload ? resource.last_success_cache : resource;
@@ -1678,6 +1724,9 @@ export class ProxyCoordinator {
     }
 
     async runTick(now = nowUtc()) {
+        if (this.collectionPromise) {
+            await this.collectionPromise;
+        }
         const data = await this.rebuildScheduleIfNeeded(now);
         const dayUtc = data.schedule.dayUtc;
         const retryState = data.retry && typeof data.retry === "object" ? data.retry : newRetryState();
@@ -1773,7 +1822,8 @@ export class ProxyCoordinator {
         const resources = {};
 
         for (const raw of Object.values(data.resources || {})) {
-            const retrying = hasKindRetry(retryState, raw.kind);
+            const retrying = hasKindRetry(retryState, raw.kind)
+                && (!retryState.resource_ids || retryState.resource_ids.includes(resourceId(raw.api_key, raw.site, raw.kind)));
             const label = `account-${accountIds[raw.api_key] || 0}:${raw.site}`;
             if (!resources[label]) {
                 resources[label] = {};

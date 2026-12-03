@@ -18,6 +18,7 @@ The worker provides forecasts, estimated actuals, scheduling guidance and cached
 - [Runtime controls (`wrangler.toml` `[vars]`)](#runtime-controls-wranglertoml-vars)
 - [Replacing a Solcast API key](#replacing-a-solcast-api-key)
 - [Forced updates](#forced-updates)
+- [Initial resource bootstrap](#initial-resource-bootstrap)
 - [Endpoints](#endpoints)
 - [Example `wrangler.toml`](#example-wranglertoml)
 - [Deployment](#deployment)
@@ -50,8 +51,8 @@ An alternative Docker deployment is also templated in this repository. Set up th
   - `daylight`, dividing sunrise-to-sunset into `UPDATE_DIVISIONS` equal intervals and fetching at the start of each interval. The first update is at sunrise; the last is one interval before sunset, closely matching the Home Assistant integration's interval approach, but rounded to whole minutes.
   - `all_day`, spreading updates over 24 hours, with optional additional updates at specific times.
 - A schedule for the day ahead, rebuilt on startup and the first cron tick of the new UTC day.
-- Discovery-backed site registration and stale-site cleanup. "Bootstraping" the proxy is by way of requesting rooftop sites for an API key or keys.
-- Forecast collection is always scheduled; estimated-actuals collection is optional and disabled by default.
+- Discovery-backed site registration and stale-site cleanup. Requesting rooftop sites registers an API key's sites without collecting resources.
+- Forecast collection is scheduled; recurring estimated-actuals collection is optional and disabled by default. Explicit initial resource bootstrap is available independently of these schedules.
 - Home Assistant integration retry model is lock-step: one retryable failure puts participating resources into coordinated retry where they follow the proxy retry delay advice.
 - While retry is active, scheduled tick forecast collection is suppressed and retries are handled by the Durable Object alarm.
 
@@ -66,7 +67,7 @@ Keep the integration's existing sites, usage, forecasts and other cache files, a
 ### Direct access to proxy
 
 1. Deploy and configure the Worker, allowing for the number of sites, API keys and enabled resources when choosing its collection schedule. If you wait until its per-minute cron is visibly firing in the Cloudflare Observability logs before switching the integration (which can take 5-10 minutes) then the configured schedule can be verified in the logs. A fresh deployment with no activated sites does not collect forecasts merely because cron is running; it needs rooftop sites discovery.
-2. Stop direct collection by every consumer that will share the proxy's API key, then change the integration's advanced Solcast URL and port settings to the proxy endpoint as described in the integration's [advanced options](https://github.com/BJReplay/ha-solcast-solar/blob/main/ADVOPTIONS.md). Keep the same API key and existing caches, and reload the integration. Successful rooftop sites discovery registers its sites for scheduled collection, and the integration loads the proxy schedule on startup. A new proxy has no forecast cache until its first successful scheduled collection, so data will not be immediately availabile.
+2. Stop direct collection by every consumer that will share the proxy's API key, then change the integration's advanced Solcast URL and port settings to the proxy endpoint as described in the integration's [advanced options](https://github.com/BJReplay/ha-solcast-solar/blob/main/ADVOPTIONS.md). Keep the same API key and existing caches, and reload the integration. Successful rooftop sites discovery registers its sites for scheduled collection, and the integration loads the proxy schedule on startup. Ordinary reads wait for the proxy's first successful scheduled collection; history-seeding requests can instead use [initial resource bootstrap](#initial-resource-bootstrap).
 3. If switching during a UTC day, allow for calls already made directly plus the proxy's remaining collections for today. The integration's existing local usage count may also prevent further fetches until UTC midnight reset, although an integration advanced option `allow_exceed_api_limit_maximum` is enabled by default when a non-standard `solcast_url` is in use so updates will not be limited by default. Switching just after the UTC reset is simpler, but not mandatory when you know there is enough remaining quota. Scheduling should adjust. Check `/proxy_status` and the integration logs rather than forcing extra updates to test the transition.
 
 ### Proxy to direct access
@@ -83,7 +84,7 @@ Keep the integration's existing sites, usage, forecasts and other cache files, a
 - `SCHEDULE_EXCEPTIONS_LOCAL_TZ`: JSON array or CSV of additional forecast collection times in `TIMEZONE`, which must be configured when this list is nonempty, including in `cron` mode. `HH:MM` entries repeat daily; local ISO timestamps without an offset or `Z` (for example, `2026-12-01T18:40:00`) apply only on their local date. Times are converted to UTC using that date's DST offset and rounded down to whole minutes. On a backward clock change only the first occurrence is used; times skipped by a forward clock change are omitted. Converted slots are combined with `SCHEDULE_EXCEPTIONS_UTC` and the base forecast schedule, then deduplicated. For example, `SCHEDULE_EXCEPTIONS_LOCAL_TZ = '["18:40"]'` with `TIMEZONE = "Australia/Melbourne"` adds 07:40 UTC in summer or 08:40 UTC in winter.
 - `ENABLE_ESTIMATED_ACTUALS`: `true`/`false` toggle for scheduled estimated-actuals fetching (default: `false`).
 - `LATITUDE`, `LONGITUDE`, `TIMEZONE`: required for `daylight`/`all_day`. `TIMEZONE` is also required for nonempty `SCHEDULE_EXCEPTIONS_LOCAL_TZ` in any mode.
-- `ACTUALS_DELAY`: minutes after local midnight baseline for actuals in `daylight`/`all_day` (mimicks the HA integration advanced option `estimated_actuals_fetch_delay`).
+- `ACTUALS_DELAY`: minutes after local midnight baseline for actuals in `daylight`/`all_day` (mimics the HA integration advanced option `estimated_actuals_fetch_delay`).
 - `POLL_DELAY_SECONDS`: fixed follow delay in `cron` mode; configured/default reference for adaptive modes.
 - `POLL_DELAY_MIN_SECONDS`: adaptive floor delay for `daylight`/`all_day` polling advice.
 - `MAX_ATTEMPTS`: maximum retry failure cycles before `give_up` is reported to downstream consumers.
@@ -118,6 +119,18 @@ It may be that you have "exceptions" to the auto-update daylight or all day upda
 Additional updates must be specified using the `SCHEDULE_EXCEPTIONS_UTC` or `SCHEDULE_EXCEPTIONS_LOCAL_TZ` runtime controls in this proxy, which will cause the integration to fetch an update just after that specific time. In contrast, a forced update will only get the most recently acquired cached update, and will work, just will not cause an actual Solcast update to occur.
 
 When either set of additional updates is configured then these will be handled by the integration auto-update feature.
+
+## Initial resource bootstrap
+
+The Home Assistant Solcast Solar integration needs both estimated actuals and forecasts when initialising a site for a new install. Its history-seeding requests (if required) add `&bootstrap=true` in proxy mode, allowing a new installation to initialise without waiting for a scheduled forecast or enabling recurring estimated-actuals collection.
+
+Bootstrap can use additional API calls outside the configured schedule, potentially exhausting the remaining daily quota until its next UTC midnight reset. It attempts initial estimated-actuals and forecasts collection where needed, even without an estimated-actuals schedule. Retries are bounded; repeated requests do not renew the bootstrap allowance.
+
+Other clients can opt in by adding `&bootstrap=true` to either resource endpoint, for example:
+
+```bash
+curl "https://your-proxy/rooftop_sites/YOUR_SITE_ID/estimated_actuals?format=json&api_key=YOUR_API_KEY&hours=168&bootstrap=true"
+```
 
 ## Endpoints
 
@@ -203,7 +216,7 @@ TIMEZONE = "Australia/Sydney"
 ENABLE_ESTIMATED_ACTUALS = "true"
 
 # Minutes after local midnight for estimated actuals collection when using daylight/all_day mode.
-# Proxy adds a daily randomized +1..14 minute offset.
+# Proxy adds a daily randomised +1..14 minute offset.
 ACTUALS_DELAY = "0"
 
 # Poll delay behaviour:
@@ -434,6 +447,6 @@ This proxy code is a "reference" implementation. Should you wish to create your 
 - `x-proxy-halted` is a hard stop: once it is true, the integration should stop queueing retries for that resource.
 - `x-proxy-give-up` is not the same as a permanent halt; it tells the integration a retry cycle exhausted but the resource may recover on the next cycle.
 - `x-proxy-collection-deferred` tells the integration that a shared upstream failure is blocking other resources even though they may have valid local cache data.
-- When a resource is in flight, a short follow delay may still be too aggressive; `x-proxy-fetch-in-progress` is the indicator to honor.
+- When a resource is in flight, a short follow delay may still be too aggressive; `x-proxy-fetch-in-progress` is the indicator to honour.
 
 A compatible proxy does not need to emit every header in the wider worker implementation, but these are the ones that matter for timing, retries, and schedule-follow behaviour.

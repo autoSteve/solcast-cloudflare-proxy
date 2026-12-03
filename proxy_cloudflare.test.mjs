@@ -71,6 +71,141 @@ async function assertReadOnly(h, action, upstreamCalls = 0) {
     return result;
 }
 
+for (const kind of ["forecasts", "estimated_actuals"]) {
+    test(`${kind} bootstrap is explicit, isolated, and persists across reloads`, async (t) => {
+        const h = await harness(t);
+        await h.register({ sites: [...DISCOVERY.sites, { resource_id: "other-site" }] });
+        const path = `/rooftop_sites/${SITE}/${kind}`;
+        assert.equal((await h.request(path, "&hours=168")).status, 503);
+        const calls = h.upstream.mock.callCount();
+        const schedule = structuredClone((await h.coordinator.load()).schedule);
+        h.replies.push({ status: 200, payload: payloadFor(kind) });
+        assert.equal((await h.request(path, "&hours=168&bootstrap=true")).status, 200);
+        assert.equal(h.upstream.mock.callCount(), calls + 1);
+        const upstreamUrl = new URL(h.upstream.mock.calls.at(-1).arguments[0]);
+        assert.equal(upstreamUrl.searchParams.has("bootstrap"), false);
+        assert.equal(upstreamUrl.pathname, path);
+        h.reload();
+        assert.equal((await h.request(path, "&hours=168&bootstrap=true")).status, 200);
+        assert.equal(h.upstream.mock.callCount(), calls + 1);
+        const data = await h.coordinator.load();
+        assert.equal(data.resources[`1|${SITE}|${kind}`].bootstrap_attempted, true);
+        assert.equal(data.resources[`1|other-site|${kind}`].fetched_at, null);
+        assert.deepEqual(data.schedule, schedule);
+    });
+
+    test(`${kind} bootstrap retries are bounded and cannot be restarted by reads`, async (t) => {
+        const h = await harness(t, { MAX_ATTEMPTS: "2" });
+        await h.register();
+        const path = `/rooftop_sites/${SITE}/${kind}`;
+        const calls = h.upstream.mock.callCount();
+        h.replies.push({ status: 502, payload: null });
+        assert.equal((await h.request(path, "&hours=168&bootstrap=true")).status, 503);
+        h.reload();
+        assert.equal((await h.request(path, "&hours=168&bootstrap=true")).status, 503);
+        assert.equal(h.upstream.mock.callCount(), calls + 1);
+        h.replies.push({ status: 502, payload: null });
+        await h.coordinator.alarm();
+        h.reload();
+        assert.equal((await h.request(path, "&hours=168&bootstrap=true")).status, 503);
+        assert.equal(h.upstream.mock.callCount(), calls + 2);
+        assert.equal(h.storage.alarm, null);
+        assert.equal((await h.coordinator.load()).resources[`1|${SITE}|${kind}`].give_up, true);
+    });
+
+    test(`${kind} bootstrap retry recovery leaves other sites untouched`, async (t) => {
+        const h = await harness(t);
+        await h.register({ sites: [...DISCOVERY.sites, { resource_id: "other-site" }] });
+        const path = `/rooftop_sites/${SITE}/${kind}`;
+        const calls = h.upstream.mock.callCount();
+        h.replies.push(new TypeError("Network failure"));
+        const failed = await h.request(path, "&hours=168&bootstrap=true");
+        assert.equal(failed.headers.get("x-proxy-last-fetch-status"), "retrying");
+        const other = await h.request(`/rooftop_sites/other-site/${kind}`, "&hours=168&bootstrap=true");
+        assert.equal(other.headers.get("x-proxy-last-fetch-status"), "not_fetched");
+        const status = await (await h.request("/proxy_status")).json();
+        assert.equal(status.resources[`account-1:other-site`][kind].attempt_result, "not_fetched");
+        h.reload();
+        h.replies.push({ status: 200, payload: payloadFor(kind) });
+        await h.coordinator.alarm();
+        assert.equal((await h.request(path, "&hours=168&bootstrap=true")).status, 200);
+        assert.equal(h.upstream.mock.callCount(), calls + 2);
+        assert.equal((await h.coordinator.load()).resources[`1|other-site|${kind}`].bootstrap_attempted, undefined);
+        assert.equal(h.storage.alarm, null);
+    });
+
+    test(`${kind} concurrent bootstrap reads share one upstream acquisition`, async (t) => {
+        const h = await harness(t);
+        await h.register();
+        const started = Promise.withResolvers();
+        const pending = Promise.withResolvers();
+        const calls = h.upstream.mock.callCount();
+        h.upstream.mock.mockImplementationOnce(async () => {
+            started.resolve();
+            return pending.promise;
+        });
+        const path = `/rooftop_sites/${SITE}/${kind}`;
+        const first = h.request(path, "&hours=168&bootstrap=true");
+        await started.promise;
+        const second = h.request(path, "&hours=168&bootstrap=true");
+        pending.resolve(Response.json(payloadFor(kind)));
+        assert.deepEqual((await Promise.all([first, second])).map((response) => response.status), [200, 200]);
+        assert.equal(h.upstream.mock.callCount(), calls + 1);
+    });
+
+    test(`${kind} bootstrap reuses a scheduled collection without an extra call`, async (t) => {
+        const h = await harness(t);
+        await h.register();
+        h.replies.push({ status: 200, payload: payloadFor(kind) });
+        await h.coordinator.collectKind(kind);
+        h.reload();
+        const calls = h.upstream.mock.callCount();
+        assert.equal((await h.request(`/rooftop_sites/${SITE}/${kind}`, "&hours=168&bootstrap=true")).status, 200);
+        assert.equal(h.upstream.mock.callCount(), calls);
+    });
+
+    for (const query of ["&bootstrap=false", "&bootstrap=invalid", "&bootstrap=true&force=true"]) {
+        test(`${kind} bootstrap does not collect for ${query}`, async (t) => {
+            const h = await harness(t);
+            await h.register();
+            const calls = h.upstream.mock.callCount();
+            assert.equal((await h.request(`/rooftop_sites/${SITE}/${kind}`, `&hours=168${query}`)).status, 503);
+            assert.equal(h.upstream.mock.callCount(), calls);
+            assert.equal((await h.coordinator.load()).resources[`1|${SITE}|${kind}`].bootstrap_attempted, undefined);
+        });
+    }
+
+    for (const status of [401, 403, 429]) {
+        test(`${kind} bootstrap cannot restart after terminal status ${status}`, async (t) => {
+            const h = await harness(t);
+            await h.register();
+            const path = `/rooftop_sites/${SITE}/${kind}`;
+            const calls = h.upstream.mock.callCount();
+            h.replies.push({ status, payload: { response_status: { error_code: "TooManyRequests" } } });
+            assert.equal((await h.request(path, "&hours=168&bootstrap=true")).status, status);
+            h.reload();
+            assert.equal((await h.request(path, "&hours=168&bootstrap=true")).status, status);
+            assert.equal(h.upstream.mock.callCount(), calls + 1);
+            assert.equal(h.storage.alarm, null);
+        });
+    }
+}
+
+test("both resource bootstrap requests can initialize concurrently without enabling actuals scheduling", async (t) => {
+    const h = await harness(t);
+    await h.register();
+    const schedule = structuredClone((await h.coordinator.load()).schedule);
+    const calls = h.upstream.mock.callCount();
+    h.replies.push({ status: 200, payload: payloadFor("estimated_actuals") });
+    h.replies.push({ status: 200, payload: payloadFor("forecasts") });
+    const responses = await Promise.all(["estimated_actuals", "forecasts"].map(
+        (kind) => h.request(`/rooftop_sites/${SITE}/${kind}`, "&hours=168&bootstrap=true"),
+    ));
+    assert.deepEqual(responses.map((response) => response.status), [200, 200]);
+    assert.equal(h.upstream.mock.callCount(), calls + 2);
+    assert.deepEqual((await h.coordinator.load()).schedule, schedule);
+});
+
 for (const { name, previousSecond, history, seconds, expectedSamples, expectedCount, expectedDelay } of [
     { name: "later phase", previousSecond: 0, seconds: [33, 33, 33], expectedSamples: 3, expectedCount: 3, expectedDelay: 48 },
     { name: "earlier phase", previousSecond: 45, seconds: [10, 10, 10], expectedSamples: 3, expectedCount: 3, expectedDelay: 25 },
