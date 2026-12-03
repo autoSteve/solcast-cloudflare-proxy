@@ -1614,8 +1614,15 @@ export class ProxyCoordinator {
         const forecastSeconds = buildForecastTimes(dayUtc, this.env);
         const actualsSeconds = buildActualsTimes(dayUtc, this.env);
         const nowSecond = utcSecondOfDay(now);
-        const forecastDone = forecastSeconds.filter((secondOfDay) => secondOfDay < nowSecond).map((secondOfDay) => `${dayUtc}:${secondOfDay}`);
-        const actualsDone = actualsSeconds.filter((secondOfDay) => secondOfDay < nowSecond).map((secondOfDay) => `${dayUtc}:${secondOfDay}`);
+        const minuteStart = nowSecond - now.getUTCSeconds();
+        const previousForecastDone = new Set(data.schedule.dayUtc === dayUtc ? data.schedule.forecastDone : []);
+        const previousActualsDone = new Set(data.schedule.dayUtc === dayUtc ? data.schedule.actualsDone : []);
+        const forecastDone = forecastSeconds
+            .filter((secondOfDay) => secondOfDay < minuteStart || previousForecastDone.has(`${dayUtc}:${secondOfDay}`))
+            .map((secondOfDay) => `${dayUtc}:${secondOfDay}`);
+        const actualsDone = actualsSeconds
+            .filter((secondOfDay) => secondOfDay < minuteStart || previousActualsDone.has(`${dayUtc}:${secondOfDay}`))
+            .map((secondOfDay) => `${dayUtc}:${secondOfDay}`);
 
         data.schedule = {
             dayUtc,

@@ -407,6 +407,43 @@ test("daylight schedule rolls over and collects via cron without daily client re
     assert.equal((await h.coordinator.load()).resources[`1|${SITE}|forecasts`].last_success_at, new Date().toISOString());
 });
 
+for (const { mode, kind } of [
+    { mode: "cron", kind: "forecasts" },
+    { mode: "all_day", kind: "forecasts" },
+    { mode: "cron", kind: "estimated_actuals" },
+]) {
+    for (const scenario of ["rollover", "configuration change"]) {
+        for (const second of [0, 13, 59]) {
+            test(`${mode} ${kind} rebuild at ${scenario} second ${second} collects the current minute once`, async (t) => {
+                const h = await harness(t, {
+                    SCHEDULE_MODE: mode, TIMEZONE: "UTC", UPDATE_DIVISIONS: "3",
+                    FORECAST_CRONS: kind === "forecasts" ? "0 0,12 * * *" : "0 13 * * *",
+                    ACTUALS_CRONS: "0 0,12 * * *",
+                    ENABLE_ESTIMATED_ACTUALS: String(kind === "estimated_actuals"),
+                });
+                await h.register();
+                const at = scenario === "rollover" ? NOW + 12 * 3600000 : NOW;
+                t.mock.timers.setTime(at + second * 1000);
+                h.coordinator.env.POLL_DELAY_SECONDS = "31";
+                h.replies.push({ status: 200, payload: payloadFor(kind) });
+                await h.tick();
+                assert.equal(h.upstream.mock.callCount(), 2);
+                const data = await h.coordinator.load();
+                const doneField = kind === "forecasts" ? "forecastDone" : "actualsDone";
+                const slot = `${data.schedule.dayUtc}:${scenario === "rollover" ? 0 : 43200}`;
+                assert.ok(data.schedule[doneField].includes(slot));
+                assert.equal(data.resources[`1|${SITE}|${kind}`].last_success_at, new Date().toISOString());
+
+                h.coordinator.env.POLL_DELAY_SECONDS = "32";
+                h.reload();
+                await h.tick();
+                assert.equal(h.upstream.mock.callCount(), 2);
+                assert.ok((await h.coordinator.load()).schedule[doneField].includes(slot));
+            });
+        }
+    }
+}
+
 test("schedule rebuilds after poll delay configuration changes", async (t) => {
     const h = await harness(t, { POLL_DELAY_SECONDS: "30", POLL_DELAY_MIN_SECONDS: "15" });
     const previous = structuredClone((await h.coordinator.load()).schedule);
