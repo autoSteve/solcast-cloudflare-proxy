@@ -36,8 +36,8 @@ async function harness(t, envOverrides = {}) {
         storage, replies, upstream,
         get coordinator() { return coordinator; },
         reload() { coordinator = new ProxyCoordinator(state, env); },
-        request(path, query = "") {
-            return worker.fetch(new Request(`https://proxy.test${path}?api_key=1&format=json${query}`), env);
+        request(path, query = "", apiKey = "1") {
+            return worker.fetch(new Request(`https://proxy.test${path}?api_key=${apiKey}&format=json${query}`), env);
         },
         tick() {
             return worker.scheduled({ cron: "* * * * *" }, env);
@@ -104,6 +104,137 @@ for (const { name, previousSecond, history, seconds, expectedSamples, expectedCo
         assert.equal((await h.request("/proxy_schedule")).headers.get("x-proxy-poll-delay-seconds"), String(expectedDelay));
         assert.equal(h.upstream.mock.callCount(), 0);
     });
+}
+
+for (const entrypoint of ["discovery", "resource"]) {
+    test(`re-key through ${entrypoint} migrates caches and retires the old account`, async (t) => {
+        const h = await harness(t);
+        await h.register();
+        for (const kind of ["forecasts", "estimated_actuals"]) {
+            h.replies.push({ status: 200, payload: payloadFor(kind) });
+            await h.coordinator.collectKind(kind);
+        }
+        const otherSite = "2222-2222-2222-2222";
+        h.replies.push({ status: 200, payload: { sites: [{ resource_id: otherSite }] } });
+        await h.request("/rooftop_sites", "", "3");
+        const before = structuredClone(await h.coordinator.load());
+        h.replies.push({ status: 200, payload: DISCOVERY });
+        const path = entrypoint === "discovery" ? "/rooftop_sites" : `/rooftop_sites/${SITE}/forecasts`;
+        assert.equal((await h.request(path, "&hours=24", "2")).status, 200);
+        h.reload();
+        const data = await h.coordinator.load();
+        assert.deepEqual(data.accounts, { "2": [SITE], "3": [otherSite] });
+        assert.deepEqual(data.retired_api_keys, ["1"]);
+        assert.equal(Object.hasOwn(data.discovery_payloads, "1"), false);
+        assert.equal(Object.hasOwn(data.account_last_requested_at, "1"), false);
+        assert.deepEqual(data.schedule, before.schedule);
+        assert.deepEqual(data.resources[`3|${otherSite}|forecasts`], before.resources[`3|${otherSite}|forecasts`]);
+        for (const kind of ["forecasts", "estimated_actuals"]) {
+            assert.equal(Object.hasOwn(data.resources, `1|${SITE}|${kind}`), false);
+            const migrated = data.resources[`2|${SITE}|${kind}`];
+            assert.deepEqual(migrated.payload, before.resources[`1|${SITE}|${kind}`].payload);
+            assert.equal(migrated.last_success_at, before.resources[`1|${SITE}|${kind}`].last_success_at);
+            assert.equal(migrated.api_key, "2");
+            assert.deepEqual(await (await h.request(`/rooftop_sites/${SITE}/${kind}`, "&hours=24", "2")).json(), payloadFor(kind));
+            for (const force of ["", "&force=true"]) {
+                assert.equal((await h.request(`/rooftop_sites/${SITE}/${kind}`, `&hours=24${force}`)).status, 403);
+            }
+            h.replies.push({ status: 200, payload: payloadFor(kind, 4) });
+            h.replies.push({ status: 200, payload: payloadFor(kind, 5) });
+            await h.coordinator.collectKind(kind);
+            const calls = h.upstream.mock.calls.slice(-2);
+            assert.deepEqual(calls.map((entry) => new URL(entry.arguments[0]).searchParams.get("api_key")).sort(), ["2", "3"]);
+        }
+        const calls = h.upstream.mock.callCount();
+        assert.equal((await h.request("/rooftop_sites")).status, 403);
+        assert.equal((await h.request("/rooftop_sites", "&force=true")).status, 403);
+        assert.equal(h.upstream.mock.callCount(), calls);
+    });
+}
+
+test("an in-flight old-key collection cannot resurrect a retired registration", async (t) => {
+    const h = await harness(t);
+    await h.register();
+    h.replies.push({ status: 200, payload: payloadFor("forecasts") });
+    await h.coordinator.collectKind("forecasts");
+    const started = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    h.upstream.mock.mockImplementationOnce(async () => {
+        started.resolve();
+        return pending.promise;
+    });
+    const collection = h.coordinator.collectKind("forecasts");
+    await started.promise;
+    h.replies.push({ status: 200, payload: DISCOVERY });
+    assert.equal((await h.request("/rooftop_sites", "", "2")).status, 200);
+    pending.resolve(Response.json(payloadFor("forecasts", 9)));
+    await collection;
+    h.reload();
+    const data = await h.coordinator.load();
+    assert.equal(Object.hasOwn(data.resources, `1|${SITE}|forecasts`), false);
+    assert.deepEqual(data.resources[`2|${SITE}|forecasts`].payload, payloadFor("forecasts"));
+    assert.equal((await h.request(`/rooftop_sites/${SITE}/forecasts`, "&hours=24&force=true")).status, 403);
+});
+
+for (const status of [401, 403, 502]) {
+    test(`re-key restores last successful caches after old-key status ${status}`, async (t) => {
+        const h = await harness(t);
+        await h.register();
+        h.replies.push({ status: 200, payload: payloadFor("forecasts") });
+        await h.coordinator.collectKind("forecasts");
+        h.replies.push({ status, payload: { error: "Old key failed" } });
+        await h.coordinator.collectKind("forecasts");
+        h.replies.push({ status: 200, payload: DISCOVERY });
+        assert.equal((await h.request("/rooftop_sites", "", "2")).status, 200);
+        h.reload();
+        const data = await h.coordinator.load();
+        const migrated = data.resources[`2|${SITE}|forecasts`];
+        assert.equal(migrated.halted, false);
+        assert.equal(migrated.retrying, false);
+        assert.equal(migrated.give_up, false);
+        assert.equal(data.retry.active, false);
+        assert.equal(h.storage.alarm, null);
+        assert.deepEqual(await (await h.request(`/rooftop_sites/${SITE}/forecasts`, "&hours=24", "2")).json(), payloadFor("forecasts"));
+    });
+}
+
+for (const status of [401, 403]) {
+    test(`failed re-key discovery with status ${status} leaves old registrations unchanged`, async (t) => {
+        const h = await harness(t);
+        await h.register();
+        const before = structuredClone(await h.coordinator.load());
+        h.replies.push({ status, payload: { error: "Invalid replacement key" } });
+        assert.equal((await h.request("/rooftop_sites", "", "2")).status, status);
+        assert.deepEqual(await h.coordinator.load(), before);
+    });
+
+    for (const force of ["", "&force=true"]) {
+        test(`discovery does not hide status ${status} behind cached success (${force || "normal"})`, async (t) => {
+            const h = await harness(t);
+            await h.register();
+            const payload = { error: "Invalid key" };
+            h.replies.push({ status, payload });
+            const response = await h.request("/rooftop_sites", force);
+            assert.equal(response.status, status);
+            assert.deepEqual(await response.json(), payload);
+        });
+
+        for (const kind of ["forecasts", "estimated_actuals"]) {
+            test(`${kind} does not hide status ${status} behind cached success (${force || "normal"})`, async (t) => {
+                const h = await harness(t);
+                await h.register();
+                h.replies.push({ status: 200, payload: payloadFor(kind) });
+                await h.coordinator.collectKind(kind);
+                const payload = { error: "Invalid key" };
+                h.replies.push({ status, payload });
+                await h.coordinator.collectKind(kind);
+                h.reload();
+                const response = await h.request(`/rooftop_sites/${SITE}/${kind}`, `&hours=24${force}`);
+                assert.equal(response.status, status);
+                assert.deepEqual(await response.json(), payload);
+            });
+        }
+    }
 }
 
 for (const field of ["exceptions", "exceptionsUtc"]) {
@@ -553,7 +684,6 @@ test("forced discovery semantics are consolidated", async (t) => {
         await h.register(latest);
         for (const reply of [
             { status: 429, payload: { error: "Throttled" } },
-            { status: 403, payload: { error: "Forbidden" } },
             { status: 500, payload: { error: "Unavailable" } },
             { status: 200, payload: { sites: [{}] } },
             { status: 200, payload: {} },
@@ -629,7 +759,7 @@ for (const kind of ["forecasts", "estimated_actuals"]) {
             { name: "retrying", status: 502, payload: { error: "Unavailable" } },
             { name: "throttled", status: 429, payload: { error: "Throttled" } },
             { name: "budget_exhausted", status: 429, payload: { response_status: { error_code: "TooManyRequests" } } },
-            { name: "permanent_error", status: 403, payload: { error: "Forbidden" } },
+            { name: "permanent_error", status: 404, payload: { error: "Not found" } },
             { name: "give_up", status: 500, payload: { error: "Unavailable" }, maxAttempts: "1" },
             { name: "invalid_success", status: 200, payload: {} },
         ];

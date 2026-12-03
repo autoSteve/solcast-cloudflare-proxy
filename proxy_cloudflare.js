@@ -1,5 +1,5 @@
 const PROXY_NAME = "solcast-proxy";
-const PROXY_VERSION = "cloudflare-do-js-1.9";
+const PROXY_VERSION = "cloudflare-do-js-1.10";
 const DO_ROUTE_PREFIX = "/_do";
 const BASE_TICK_CRON = "* * * * *";
 
@@ -853,6 +853,7 @@ function scheduleConfigKey(env) {
 function defaultState() {
     return {
         accounts: {},
+        retired_api_keys: [],
         account_last_requested_at: {},
         discovery_payloads: {},
         resources: {},
@@ -1003,6 +1004,7 @@ export class ProxyCoordinator {
             data.accounts = {};
         }
         data.account_last_requested_at ||= {};
+        data.retired_api_keys ||= [];
         if (!data.discovery_payloads || typeof data.discovery_payloads !== "object") {
             data.discovery_payloads = {};
         }
@@ -1040,6 +1042,54 @@ export class ProxyCoordinator {
 
     async registerSites(data, apiKey, sites) {
         let changed = false;
+        const previousKeys = Object.keys(data.accounts).filter(
+            (key) => key !== apiKey && data.accounts[key].some((site) => sites.has(site)),
+        );
+        for (const previousKey of previousKeys) {
+            for (const [rid, resource] of Object.entries(data.resources)) {
+                if (resource.api_key !== previousKey) {
+                    continue;
+                }
+                if (sites.has(resource.site)) {
+                    const targetId = resourceId(apiKey, resource.site, resource.kind);
+                    const existing = data.resources[targetId];
+                    if (!existing || (fromIso(resource.last_success_at)?.getTime() || 0) > (fromIso(existing.last_success_at)?.getTime() || 0)) {
+                        const cached = resource.payload ? resource : resource.last_success_cache;
+                        data.resources[targetId] = {
+                            ...resource,
+                            ...(cached || {}),
+                            api_key: apiKey,
+                            registered_at: iso(nowUtc()),
+                            last_success_cache: null,
+                            error_payload: null,
+                            status: cached?.payload ? 200 : 0,
+                            detail: "",
+                            rate_limit_headers: {},
+                            consecutive_failures: 0,
+                            attempt_result: cached?.payload ? "clean_success" : "not_fetched",
+                            retries_used: 0,
+                            retrying: false,
+                            give_up: false,
+                            halted: false,
+                            in_flight: false,
+                            next_attempt_at: null,
+                        };
+                    }
+                }
+                delete data.resources[rid];
+            }
+            data.retired_api_keys.push(previousKey);
+            delete data.accounts[previousKey];
+            delete data.discovery_payloads[previousKey];
+            delete data.account_last_requested_at[previousKey];
+            changed = true;
+        }
+        if (previousKeys.length && data.retry.active && !Object.values(data.resources).some(
+            (resource) => resource.retrying && data.retry.kinds.includes(resource.kind),
+        )) {
+            data.retry = newRetryState();
+            await this.state.storage.deleteAlarm();
+        }
         const sortedSites = [...sites].sort();
         if (JSON.stringify(data.accounts[apiKey] || []) !== JSON.stringify(sortedSites)) {
             data.accounts[apiKey] = sortedSites;
@@ -1111,6 +1161,10 @@ export class ProxyCoordinator {
     }
 
     async discover(apiKey) {
+        const data = await this.load();
+        if (data.retired_api_keys.includes(apiKey)) {
+            return { status: 403, payload: { error: "API key has been replaced" }, detail: "API key has been replaced" };
+        }
         const { status, payload, detail } = await fetchUpstream(
             this.env,
             "/rooftop_sites",
@@ -1141,7 +1195,9 @@ export class ProxyCoordinator {
             sites.add(site.resource_id);
         }
 
-        const data = await this.load();
+        if (data.retired_api_keys.includes(apiKey)) {
+            return { status: 403, payload: { error: "API key has been replaced" }, detail: "API key has been replaced" };
+        }
         await this.registerSites(data, apiKey, sites);
         data.discovery_payloads[apiKey] = payload;
         data.account_last_requested_at[apiKey] = iso(nowUtc());
@@ -1291,12 +1347,15 @@ export class ProxyCoordinator {
         let minRetryAfterSeconds = null;
 
         for (const entry of resources) {
-            if (entry.resource.halted) {
+            if (entry.resource.halted || data.retired_api_keys.includes(entry.resource.api_key)) {
                 continue;
             }
 
             const hours = entry.resource.kind === FORECAST_KIND ? FORECAST_REQUEST_HOURS : ACTUALS_REQUEST_HOURS;
             const result = await this.collectOne(entry.resource, hours);
+            if (data.retired_api_keys.includes(entry.resource.api_key)) {
+                continue;
+            }
             entry.resource = result.resource;
             if (result.success) {
                 succeeded += 1;
@@ -1446,6 +1505,9 @@ export class ProxyCoordinator {
         if (fmt !== "json" || !Number.isFinite(hours) || hours <= 0) {
             return jsonResponse({ error: "Positive hours and JSON format required" }, 400, baseHeaders);
         }
+        if (data.retired_api_keys.includes(apiKey)) {
+            return jsonResponse({ error: "API key has been replaced" }, 403, baseHeaders);
+        }
 
         let stateData = await this.load();
         const rid = resourceId(apiKey, siteId, kind);
@@ -1473,7 +1535,7 @@ export class ProxyCoordinator {
             }
             for (const resourceKind of [FORECAST_KIND, ACTUALS_KIND]) {
                 const resourceKey = resourceId(apiKey, siteId, resourceKind);
-                stateData.resources[resourceKey] = newResourceState(apiKey, siteId, resourceKind);
+                stateData.resources[resourceKey] ||= newResourceState(apiKey, siteId, resourceKind);
             }
             resource = stateData.resources[rid];
         }
@@ -1498,6 +1560,10 @@ export class ProxyCoordinator {
             "x-proxy-requested-hours": String(hours),
             "x-proxy-cache-hours": String(cached?.hours || 0),
         };
+
+        if ([401, 403].includes(Number(resource.status))) {
+            return jsonResponse(resource.error_payload || { error: "API key authentication failed" }, Number(resource.status), headers);
+        }
 
         if (!force && Number(resource.status) === 429) {
             const responsePayload = resource.attempt_result === "budget_exhausted" ? resource.error_payload : null;
@@ -1807,7 +1873,7 @@ export class ProxyCoordinator {
             }
             return jsonResponse(data.discovery_payloads[apiKey], 200, headers);
         }
-        if (hasFallback && discovered.status !== 200) {
+        if (hasFallback && discovered.status !== 200 && ![401, 403].includes(discovered.status)) {
             return jsonResponse(data.discovery_payloads[apiKey], 200, headers);
         }
         if (discovered.payload !== null && discovered.payload !== undefined) {

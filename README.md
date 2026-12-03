@@ -16,6 +16,7 @@ The worker provides forecasts, estimated actuals, scheduling guidance and cached
 - [Behaviour](#behaviour)
 - [Home Assistant: Switching between direct API access and the proxy](#home-assistant-switching-between-direct-api-access-and-the-proxy)
 - [Runtime controls (`wrangler.toml` `[vars]`)](#runtime-controls-wranglertoml-vars)
+- [Replacing a Solcast API key](#replacing-a-solcast-api-key)
 - [Forced updates](#forced-updates)
 - [Endpoints](#endpoints)
 - [Example `wrangler.toml`](#example-wranglertoml)
@@ -58,7 +59,7 @@ An alternative Docker deployment is also templated in this repository. Set up th
 
 Deploy the proxy whenever convenient, but coordinate when it starts collecting with when the Home Assistant integration stops calling Solcast directly. If the remaining quota is uncertain, stop updating forecasts directly to Solcast before UTC midnight and start the proxy after the reset. Scheduling consistency for the Home Assistant integration and proxy might matter during the switch, with daylight scheduling very close to the integration sunrise to sunset scheduling.
 
-The Home Assistant integration persists its own API usage counters and resets daily usage at UTC midnight, not local midnight. These counters are local bookkeeping, not a live Solcast account balance, and they are not transferred to or synchronised with the worker. The proxy does not know how many calls were already made directly (and does not care), and the integration cannot account for every upstream call made independently by the proxy. Repeated cache reads do not result in upstream calls.
+The Home Assistant integration persists its own API usage counters and resets daily usage at UTC midnight. These counters are local bookkeeping, not a live Solcast account balance, and they are not transferred to or synchronised with the worker. The proxy does not know how many calls were already made directly (and does not care), and the integration cannot account for every upstream call made independently by the proxy. Repeated cache reads do not result in upstream calls.
 
 Keep the integration's existing sites, usage, forecasts and other cache files, as they will be compatible.
 
@@ -87,6 +88,26 @@ Keep the integration's existing sites, usage, forecasts and other cache files, a
 - `POLL_DELAY_MIN_SECONDS`: adaptive floor delay for `daylight`/`all_day` polling advice.
 - `MAX_ATTEMPTS`: maximum retry failure cycles before `give_up` is reported to downstream consumers.
 - `RETRY_BACKOFF_SECONDS`: retry backoff base for alarm scheduling.
+
+## Replacing a Solcast API key
+
+1. Generate the replacement API key in the Solcast API toolkit (https://toolkit.solcast.com.au/).
+2. In Home Assistant, reconfigure the Solcast Solar integration with the replacement key, or supply it in the reauthentication flow. Keep its advanced Solcast URL pointed at the proxy. The integration validates the key by requesting `/rooftop_sites` through the proxy; a successful discovery performs migration before the integration resumes fetching resources.
+3. Update every other consumer of that proxy to use the replacement key. Consumers still using the old key will receive HTTP `403`. They must not continue using the retired key.
+
+For clients other than Home Assistant, explicitly request discovery with the replacement key before resuming resource reads:
+
+```bash
+curl -sS "https://YOUR_PROXY/rooftop_sites?format=json&api_key=NEW_API_KEY"
+```
+
+Confirm HTTP `200` and the expected rooftop IDs. Failed or malformed discovery does not migrate or retire anything. No proxy restart or redeployment is needed for subsequent key changes. A first non-forced resource request with the replacement key can also trigger discovery, but explicit discovery makes the migration of rooftop sites easier to verify.
+
+When authenticated discovery returns a site already registered under another key, the proxy treats that key as replaced. It migrates matching forecast and estimated-actuals caches, preserving their last successful collection times and coverage, and retires the old account registration. Sites absent from the replacement key's discovery are not transferred.
+
+The new key can immediately read migrated caches, including the last successful data retained after an old-key collection failure. Authentication failures, halted flags and retry state on migrated resources are reset.
+
+The Home Assistant integration reads a resource HTTP `403` as requiring reauthentication.
 
 ## Forced updates
 
@@ -117,11 +138,11 @@ Successful discovery refreshes the API key's discovery data but does not renew e
 
 ### Forced cached responses
 
-Add `&force=true` to any of the three `/rooftop_sites` requests above to return the last known successful response for that API key and, where applicable, site and resource kind. This bypasses previous upstream failures, active retries, rate limiting, exhausted budgets and permanent collection failures for a read. It does not force an upstream fetch.
+Add `&force=true` to any of the three `/rooftop_sites` requests above to return the last known successful response for that API key and, where applicable, site and resource kind. This bypasses previous upstream failures, active retries, rate limiting, exhausted budgets and non-authentication permanent collection failures for a read. Authentication failures (`401`/`403`) and retired keys are never bypassed. It does not force an upstream fetch.
 
 - `force` is a proxy-only parameter, and is never forwarded upstream.
 - Bare `force` and the values `true`, `1`, `yes` and `on` enable it; values are case-insensitive. Omitted `force`, `false`, `0`, `no`, `off` and unrecognised values retain normal behaviour.
-- Forced sites discovery uses the persisted successful site list, but does attempt to get fresher data from Solcast; it returns cached data even if the upstream call fails. An empty successful site list is valid.
+- Forced sites discovery uses the persisted successful site list, but does attempt to get fresher data from Solcast; it returns cached data if the upstream call fails, except for `401`/`403`. Retired keys return `403` without an upstream call. An empty successful site list is valid.
 - Forced forecasts and estimated actuals still validate `format=json` and positive `hours`, and apply the normal current-time window filtering. Old cached data can therefore produce an empty array; `force` does not make expired data current.
 - With no successful response cached, the proxy returns HTTP `503`.
 - Collection/retry headers remain true to present state, even with HTTP `200`: inspect `x-proxy-last-success-at`, `x-proxy-upstream-status` and `x-proxy-last-fetch-status` to assess freshness and collection failures.
