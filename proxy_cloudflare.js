@@ -1210,11 +1210,17 @@ export class ProxyCoordinator {
         resource.in_flight = true;
         resource.fetched_at = iso(now);
 
-        const { status, payload, detail, guidance } = await fetchUpstream(
-            this.env,
-            `/rooftop_sites/${resource.site}/${resource.kind}`,
-            new URLSearchParams({ format: "json", api_key: resource.api_key, hours: String(hours) }).toString(),
-        );
+        let result;
+        try {
+            result = await fetchUpstream(
+                this.env,
+                `/rooftop_sites/${resource.site}/${resource.kind}`,
+                new URLSearchParams({ format: "json", api_key: resource.api_key, hours: String(hours) }).toString(),
+            );
+        } catch {
+            result = { status: 502, payload: null, detail: "Upstream request failed", guidance: {} };
+        }
+        const { status, payload, detail, guidance } = result;
 
         resource.status = status;
         resource.detail = detail;

@@ -25,6 +25,7 @@ async function harness(t, envOverrides = {}) {
         assert.ok(replies.length, "Unexpected upstream request");
         const reply = replies.shift();
         if (reply instanceof Error) throw reply;
+        if (reply instanceof Response) return reply;
         return Response.json(reply.payload, { status: reply.status, headers: reply.headers || {} });
     });
     const env = { SCHEDULE_MODE: "cron", ...envOverrides };
@@ -570,6 +571,69 @@ test("discovery and invalid resource requests do not refresh site activity", asy
     assert.deepEqual(data.discovery_payloads["1"], DISCOVERY);
     assert.equal(h.upstream.mock.callCount(), 2);
 });
+
+for (const kind of ["forecasts", "estimated_actuals"]) {
+    for (const { name, failure } of [
+        { name: "connection", failure: () => new TypeError("fetch failed") },
+        {
+            name: "response body", failure: () => new Response(new ReadableStream({
+                start(controller) { controller.error(new Error("Body read failed")); },
+            })),
+        },
+    ]) {
+        test(`${kind} ${name} failures follow coordinated retry, recovery and give-up`, async (t) => {
+            const h = await harness(t, { MAX_ATTEMPTS: "3" });
+            await h.register();
+            h.replies.push({ status: 200, payload: payloadFor(kind) });
+            await h.coordinator.collectKind(kind);
+            const lastSuccess = new Date().toISOString();
+
+            for (const attempt of [1, 2]) {
+                h.replies.push(failure());
+                await h.coordinator.collectKind(kind);
+                h.reload();
+                const data = await h.coordinator.load();
+                const resource = data.resources[`1|${SITE}|${kind}`];
+                assert.equal(data.retry.active, true);
+                assert.equal(data.retry.attempts, attempt);
+                assert.deepEqual(data.retry.kinds, [kind]);
+                assert.ok(h.storage.alarm > Date.now());
+                assert.equal(resource.status, 502);
+                assert.equal(resource.attempt_result, "retrying");
+                assert.equal(resource.consecutive_failures, attempt);
+                assert.equal(resource.in_flight, false);
+                assert.equal(resource.halted, false);
+                assert.equal(resource.payload, null);
+                assert.equal(resource.last_success_at, lastSuccess);
+                assert.equal((await h.request(`/rooftop_sites/${SITE}/${kind}`, "&hours=24")).status, 503);
+                assert.deepEqual(await (await h.request(`/rooftop_sites/${SITE}/${kind}`, "&hours=24&force=true")).json(), payloadFor(kind));
+                t.mock.timers.setTime(h.storage.alarm);
+            }
+
+            h.replies.push({ status: 200, payload: payloadFor(kind, 4) });
+            await h.coordinator.alarm();
+            const recovered = await h.coordinator.load();
+            assert.equal(recovered.retry.active, false);
+            assert.equal(h.storage.alarm, null);
+            assert.equal(recovered.resources[`1|${SITE}|${kind}`].attempt_result, "retry_success");
+            assert.deepEqual(await (await h.request(`/rooftop_sites/${SITE}/${kind}`, "&hours=24")).json(), payloadFor(kind, 4));
+
+            h.coordinator.env.MAX_ATTEMPTS = "2";
+            h.replies.push(failure());
+            await h.coordinator.collectKind(kind);
+            t.mock.timers.setTime(h.storage.alarm);
+            h.replies.push(failure());
+            await h.coordinator.alarm();
+            h.reload();
+            const exhausted = await h.coordinator.load();
+            assert.equal(exhausted.retry.active, false);
+            assert.equal(h.storage.alarm, null);
+            assert.equal(exhausted.resources[`1|${SITE}|${kind}`].attempt_result, "give_up");
+            assert.equal(exhausted.resources[`1|${SITE}|${kind}`].give_up, true);
+            assert.equal(exhausted.resources[`1|${SITE}|${kind}`].in_flight, false);
+        });
+    }
+}
 
 test("retry-after header is honoured over local backoff", async (t) => {
     t.mock.method(Math, "random", () => 0);
