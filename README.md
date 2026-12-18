@@ -6,7 +6,7 @@ Originally designed to run on the Cloudflare Workers free tier, it can also be r
 
 It is compatible with the Home Assistant custom component integration Solcast Solar, which is available via the Marketplace for 3rd party components. See the [ADVOPTIONS.md](https://github.com/BJReplay/ha-solcast-solar/blob/main/ADVOPTIONS.md) file there for the way to configure it to use a proxy. The minimum supportable version of the Solcast Solar integration is v4.7.0, with specific proxy-aware capabilities added in that release to match this repository reference implementation.
 
-This proxy does not need to be used with the Home Assistant Solcast Solar integration, and will function independently.
+The proxy runs independently and can serve any Solcast API client.
 
 The worker provides forecasts, estimated actuals, scheduling guidance and cached rooftop resource serving, allowing multiple consumers to utilise a limited number of hobbyist API calls for more than one API consumer. Multiple Solcast API keys will also be proxied by a single instance.
 
@@ -40,7 +40,7 @@ The worker provides forecasts, estimated actuals, scheduling guidance and cached
   - Coordinator computes due forecast/actual update times from its schedule.
   - Retries are alarm-driven for efficiency and effective back-off delay between attempts.
 
-An entirely local proxy worker is possible without bothering with Cloudflare. See [Local Simulator Workflow](#local_simulator_workflow), and get hints from the example `toml`. In short, run on Linux/Mac/Windows/+ with prerequisites, and set the Solcast host/port to `api.solcast.com.au`/`443` in `wrangler.toml`. By doing so the Python launcher can be used to spin up the worker on any server using wrangler and bind the proxy to all interfaces by default or one specific interface.
+For local deployment, see [Local simulator workflow](#local-simulator-workflow) and the example `wrangler.toml`. Set the Solcast host/port to `api.solcast.com.au`/`443` to use the live API. The Python launcher runs the worker using Wrangler and binds to all interfaces by default, or a specific interface when configured.
 
 An alternative Docker deployment is also templated in this repository. Set up the `wrangler.toml` to point at api.solcast.com.au with desired scheduling and then `docker compose up -d --build`. It will have a self-signed certificate, so test (and bootstrap) with something like `curl -ksS "https://localhost:9443/rooftop_sites?format=json&api_key=my2E8APIykeysgoesxaheregkblahPuv"`.
 
@@ -58,22 +58,22 @@ An alternative Docker deployment is also templated in this repository. Set up th
 
 ## Home Assistant: Switching between direct API access and the proxy
 
-Deploy the proxy whenever convenient, but coordinate when it starts collecting with when the Home Assistant integration stops calling Solcast directly. If the remaining quota is uncertain, stop updating forecasts directly to Solcast before UTC midnight and start the proxy after the reset. Scheduling consistency for the Home Assistant integration and proxy might matter during the switch, with daylight scheduling very close to the integration sunrise to sunset scheduling.
+Coordinate the switch so direct collection stops before proxy collection starts. Switching at the UTC midnight quota reset gives the proxy a fresh daily allowance.
 
-The Home Assistant integration persists its own API usage counters and resets daily usage at UTC midnight. These counters are local bookkeeping, not a live Solcast account balance, and they are not transferred to or synchronised with the worker. The proxy does not know how many calls were already made directly (and does not care), and the integration cannot account for every upstream call made independently by the proxy. Repeated cache reads do not result in upstream calls.
+The integration and proxy track API usage separately. When switching during a UTC day, allow for calls already made directly plus the proxy's remaining scheduled collections. Clients share the proxy's cached data, so repeated reads use the same upstream collection.
 
 Keep the integration's existing sites, usage, forecasts and other cache files, as they will be compatible.
 
 ### Direct access to proxy
 
-1. Deploy and configure the Worker, allowing for the number of sites, API keys and enabled resources when choosing its collection schedule. If you wait until its per-minute cron is visibly firing in the Cloudflare Observability logs before switching the integration (which can take 5-10 minutes) then the configured schedule can be verified in the logs. A fresh deployment with no activated sites does not collect forecasts merely because cron is running; it needs rooftop sites discovery.
+1. Deploy and configure the Worker, allowing for the number of sites, API keys and enabled resources when choosing its collection schedule. Verify the per-minute cron in the Cloudflare Observability logs; it usually starts within 5-10 minutes. Rooftop sites discovery registers sites for collection.
 2. Stop direct collection by every consumer that will share the proxy's API key, then change the integration's advanced Solcast URL and port settings to the proxy endpoint as described in the integration's [advanced options](https://github.com/BJReplay/ha-solcast-solar/blob/main/ADVOPTIONS.md). Keep the same API key and existing caches, and reload the integration. Successful rooftop sites discovery registers its sites for scheduled collection, and the integration loads the proxy schedule on startup. Ordinary reads wait for the proxy's first successful scheduled collection; history-seeding requests can instead use [initial resource bootstrap](#initial-resource-bootstrap).
-3. If switching during a UTC day, allow for calls already made directly plus the proxy's remaining collections for today. The integration's existing local usage count may also prevent further fetches until UTC midnight reset, although an integration advanced option `allow_exceed_api_limit_maximum` is enabled by default when a non-standard `solcast_url` is in use so updates will not be limited by default. Switching just after the UTC reset is simpler, but not mandatory when you know there is enough remaining quota. Scheduling should adjust. Check `/proxy_status` and the integration logs rather than forcing extra updates to test the transition.
+3. Check `/proxy_status` and the integration logs to verify collection and scheduling. The integration's `allow_exceed_api_limit_maximum` advanced option is enabled by default for a custom `solcast_url`, allowing cache reads beyond its local API usage limit.
 
 ### Proxy to direct access
 
 1. Stop upstream proxy collection for the API key before restoring direct access. This includes scheduled cron collection and any pending alarm-driven retries; removing cron alone does not cancel an existing retry alarm, so deleting the worker is advised.
-2. Restore the integration's default Solcast URL and port settings, or remove the advanced options and reload it. Direct discovery clears proxy mode, and the integration resumes its own scheduling. Keep the existing usage counters and forecast caches, but do not assume the counters are correct. For a predictable fresh daily budget, stop proxy collection before UTC midnight and resume direct collection after the reset.
+2. Restore the integration's default Solcast URL and port settings, or remove the advanced options and reload it. Direct discovery clears proxy mode, and the integration resumes its own scheduling using its existing caches. Stopping proxy collection before UTC midnight and resuming direct collection after the reset gives direct collection a fresh daily allowance.
 
 ## Runtime controls (`wrangler.toml` `[vars]`)
 
@@ -94,7 +94,7 @@ Keep the integration's existing sites, usage, forecasts and other cache files, a
 
 1. Generate the replacement API key in the Solcast API toolkit (https://toolkit.solcast.com.au/).
 2. In Home Assistant, reconfigure the Solcast Solar integration with the replacement key, or supply it in the reauthentication flow. Keep its advanced Solcast URL pointed at the proxy. The integration validates the key by requesting `/rooftop_sites` through the proxy; a successful discovery performs migration before the integration resumes fetching resources.
-3. Update every other consumer of that proxy to use the replacement key. Consumers still using the old key will receive HTTP `403`. They must not continue using the retired key.
+3. Update every other consumer of that proxy to use the replacement key. The retired key returns HTTP `403`.
 
 For clients other than Home Assistant, explicitly request discovery with the replacement key before resuming resource reads:
 
@@ -102,11 +102,11 @@ For clients other than Home Assistant, explicitly request discovery with the rep
 curl -sS "https://YOUR_PROXY/rooftop_sites?format=json&api_key=NEW_API_KEY"
 ```
 
-Confirm HTTP `200` and the expected rooftop IDs. Failed or malformed discovery does not migrate or retire anything. No proxy restart or redeployment is needed for subsequent key changes. A first non-forced resource request with the replacement key can also trigger discovery, but explicit discovery makes the migration of rooftop sites easier to verify.
+Confirm HTTP `200` and the expected rooftop IDs.
 
-When authenticated discovery returns a site already registered under another key, the proxy treats that key as replaced. It migrates matching forecast and estimated-actuals caches, preserving their last successful collection times and coverage, and retires the old account registration. Sites absent from the replacement key's discovery are not transferred.
+When authenticated discovery returns a site already registered under another key, the proxy treats that key as replaced. It transfers the matching sites' forecast and estimated-actuals caches, preserving their last successful collection times and coverage, and retires the old account registration.
 
-The new key can immediately read migrated caches, including the last successful data retained after an old-key collection failure. Authentication failures, halted flags and retry state on migrated resources are reset.
+The new key can immediately read the transferred caches and collection resumes using the replacement key.
 
 The Home Assistant integration reads a resource HTTP `403` as requiring reauthentication.
 
@@ -114,11 +114,7 @@ The Home Assistant integration reads a resource HTTP `403` as requiring reauthen
 
 In proxy mode, the Home Assistant Solcast Solar integration accepts both `update_forecasts` and `force_update_forecasts` regardless of its local auto-update setting. Both are treated as manual forced refreshes of the proxy cache.
 
-It may be that you have "exceptions" to the auto-update daylight or all day update times, and if you are using the Home Assistant Solcast Solar integration then these will be configured using an automation to perform a "forced" update. This is not the way that this proxy expects an exception to that scheduling to occur.
-
-Additional updates must be specified using the `SCHEDULE_EXCEPTIONS_UTC` or `SCHEDULE_EXCEPTIONS_LOCAL_TZ` runtime controls in this proxy, which will cause the integration to fetch an update just after that specific time. In contrast, a forced update will only get the most recently acquired cached update, and will work, just will not cause an actual Solcast update to occur.
-
-When either set of additional updates is configured then these will be handled by the integration auto-update feature.
+For additional Solcast collections outside the regular schedule, configure `SCHEDULE_EXCEPTIONS_UTC` or `SCHEDULE_EXCEPTIONS_LOCAL_TZ`. The integration follows these additional collection times automatically. Manual updates read the latest cached data.
 
 ## Initial resource bootstrap
 
@@ -145,22 +141,22 @@ The proxy supports multiple API keys and learns which sites belong to each key w
 
 Successful discovery registers every returned site for scheduled forecast collection and, when enabled, estimated-actuals collection.
 
-Either a valid downstream resource request or a successful upstream resource collection keeps each key/site pair active. Activity on forecasts or estimated actuals keeps both kinds active for that pair, without affecting other sites or keys. After 24 hours with neither kind of activity, its resource state and cached data are deleted and collection stops. Failed or malformed upstream responses do not refresh activity. Successful scheduled collections can keep a site active even if clients stop requesting it.
+Client resource requests and successful Solcast collections keep each key/site pair active. Activity on forecasts or estimated actuals keeps both resources active for that site. After 24 hours of inactivity, the site's resource state and cached data expire and collection stops.
 
-Successful discovery refreshes the API key's discovery data but does not renew existing sites' activity windows or replace their cached data. Later successful discovery calls register newly returned sites and remove resources for sites no longer returned for that key. Keys and their discovery data expire after 24 hours without successful discovery, a valid site-specific request, or successful resource collection.
+Discovery refreshes the API key's site list, registers new sites and removes sites that are no longer returned by Solcast. Keys and their discovery data remain active through successful discovery, client resource requests or successful Solcast collections, and expire after 24 hours of inactivity.
 
 ### Forced cached responses
 
-Add `&force=true` to any of the three `/rooftop_sites` requests above to return the last known successful response for that API key and, where applicable, site and resource kind. This bypasses previous upstream failures, active retries, rate limiting, exhausted budgets and non-authentication permanent collection failures for a read. Authentication failures (`401`/`403`) and retired keys are never bypassed. It does not force an upstream fetch.
+Add `&force=true` to any of the three `/rooftop_sites` requests above to read the last successful cached response during collection failures or retries. Authentication failures (`401`/`403`) and retired keys still return an error.
 
-- `force` is a proxy-only parameter, and is never forwarded upstream.
-- Bare `force` and the values `true`, `1`, `yes` and `on` enable it; values are case-insensitive. Omitted `force`, `false`, `0`, `no`, `off` and unrecognised values retain normal behaviour.
-- Forced sites discovery uses the persisted successful site list, but does attempt to get fresher data from Solcast; it returns cached data if the upstream call fails, except for `401`/`403`. Retired keys return `403` without an upstream call. An empty successful site list is valid.
-- Forced forecasts and estimated actuals still validate `format=json` and positive `hours`, and apply the normal current-time window filtering. Old cached data can therefore produce an empty array; `force` does not make expired data current.
+- `force` is a proxy-only parameter.
+- Bare `force` and the values `true`, `1`, `yes` and `on` enable it; values are case-insensitive.
+- Forced sites discovery attempts to refresh the site list from Solcast, with the cached list available if collection fails.
+- Forced forecast and estimated-actuals reads use cached data filtered to the requested time window.
 - With no successful response cached, the proxy returns HTTP `503`.
 - Collection/retry headers remain true to present state, even with HTTP `200`: inspect `x-proxy-last-success-at`, `x-proxy-upstream-status` and `x-proxy-last-fetch-status` to assess freshness and collection failures.
 
-The Home Assistant Solcast Solar integration _never_ utilises the `force` parameter, with it favouring situational awareness and lock-step behaviour over receiving potentially out-of-date information; it caches the latest forecasts and sites data so it does not need this proxy mechanism. Your other scripts and code may need it.
+The Home Assistant Solcast Solar integration uses ordinary proxy requests and maintains its own cache. The `force` parameter is available to other clients that need cached responses during collection failures.
 
 ## Example `wrangler.toml`
 
@@ -234,9 +230,11 @@ invocation_logs = true
 
 ## Deployment
 
-Once the worker is deployed at Cloudflare it will take approximately five minutes for the per-minute cron schedule to begin firing. With worker observability logs enabled the first every-minute `* * * * *` will eventually show up, and it is at this point that things like schedules are created for all-day and daylight scheduling options. The Home Assistant integration (or anything else) should not be configured to use the proxy until this first cron execution has occurred.
+After deployment, the per-minute schedule usually starts within five minutes. With Worker observability logs enabled, look for the `* * * * *` cron entry to confirm it is running.
 
-The per-minute cron rebuilds the schedule on its first tick after UTC midnight and continues collection without integration requests. Cloudflare may dispatch that tick partway through the minute. A normal redeploy preserves Durable Object state, but the next coordinator request rebuilds the schedule when deployment configuration changed. This includes `POLL_DELAY_SECONDS` and `POLL_DELAY_MIN_SECONDS`, so a freshly deployed `x-proxy-poll-delay-seconds` value is not paired with stale schedule metadata. (The proxy version is also part of the rebuild key; bump `PROXY_VERSION` with schedule-affecting implementation changes so code-only deploys invalidate the persisted schedule.)
+The proxy checks for scheduled collections every minute and creates each day's schedule on its first check after UTC midnight. Once sites are registered, collection runs automatically, independently of any client requests. Cloudflare may run these checks partway through the minute rather than exactly at second zero.
+
+Redeploying the same Worker preserves its registered sites, cached data and collection history. Changes to schedule settings, including `POLL_DELAY_SECONDS` and `POLL_DELAY_MIN_SECONDS`, take effect on the next schedule check or client request that reads the schedule.
 
 ## Local simulator workflow
 
@@ -244,7 +242,7 @@ For development purposes, this repo includes a local Python launcher that wires 
 
 ### 0) Set-up in the dev. container if required
 
-Install node, npm and wrangler. Versions may change.
+Install Node.js, npm and Wrangler.
 
 ```
 curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
@@ -339,20 +337,20 @@ curl -sS -D - "$BASE_URL/rooftop_sites?format=json&api_key=$API_KEY" -o /dev/nul
 
 ## Home Assistant integration notes
 
-- For local dev (`https://127.0.0.1:9443`), Wrangler uses a development certificate; set integration `ssl_verify` to `false` unless that cert is explicitly trusted, which it won't be, so set it in `solcast-advanced.json`.
+- For local dev (`https://127.0.0.1:9443`), Wrangler uses a development certificate. Trust that certificate in Home Assistant, or set `ssl_verify` to `false` in `solcast-advanced.json` for local testing.
 - `x-proxy-poll-delay-seconds` behaviour:
   - `cron` mode: fixed from `POLL_DELAY_SECONDS`.
   - `daylight`/`all_day`: adaptive from observed tick timing, floored by `POLL_DELAY_MIN_SECONDS`.
-  - The integration refreshes proxy schedule headers five seconds before the next proxy forecast collection so that it can do things like adjust proxy-follow timing.
+  - The integration refreshes proxy schedule headers five seconds before the next forecast collection to use the latest polling delay.
 - Estimated actuals schedule behaviour:
   - `ENABLE_ESTIMATED_ACTUALS=false` (default): no estimated-actuals slots are scheduled.
   - `ENABLE_ESTIMATED_ACTUALS=true`: estimated-actuals slots are scheduled per mode (`ACTUALS_CRONS` or `ACTUALS_DELAY`).
 
 ## Durable Object storage notes
 
-The implementation uses SQLite-backed Durable Object storage. Deploying under a different Worker script/namespace creates a separate storage space.
+The proxy uses Cloudflare Durable Object storage to retain registered sites, cached responses and scheduling information across restarts and deployments.
 
-For storage continuity keep Worker and DO migration lineage consistent.
+To retain this data when updating the proxy, deploy to the existing Worker and keep its Durable Object configuration and migration history in `wrangler.toml`.
 
 ## Troubleshooting
 
@@ -404,13 +402,13 @@ These are the headers that matter when the proxy is following a cron-driven fore
 
 These are the headers that describe the adaptive schedule used for daylight and all-day collection. The tick statistics are emitted in every mode, but they are only materially used to drive the adaptive delay in daylight/all_day mode.
 
-Tick timing history persists across restarts. Three consecutive ticks spanning at most two seconds, all at least ten seconds away from the previous history's P90, reset the timing samples and observation count. The previous history must contain at least three samples, but may contain mixed timing phases. The reset is logged and preserves schedules, cached forecasts, usage, and retry state.
+The proxy remembers observed collection timing across restarts and adjusts its polling advice as Cloudflare's dispatch timing changes.
 
 - `x-proxy-poll-delay-seconds` — adaptive follow delay recommended from observed tick timing.
-- `x-proxy-poll-delay-confidence` — optional confidence signal for the adaptive scheduling estimate; not a hard gate, but a useful indicator of schedule stability.
+- `x-proxy-poll-delay-confidence`: optional confidence indicator for the adaptive polling estimate.
 - `x-proxy-observed-tick-second-p90` — observed tick timing percentile used to estimate safe follow delays in adaptive scheduling.
 - `x-proxy-schedule-day-utc` — the currently active UTC schedule day in the proxy.
-- `x-proxy-forecast-times-utc` — comma-separated forecast collection times in UTC as 'hh:mm' with _no_ seconds. (The seconds are adaptively worked out from the poll delay, which might mean the integration ends up fetching in the minute after the proxy, but still closely following it.)
+- `x-proxy-forecast-times-utc`: comma-separated forecast collection times in UTC as `HH:MM`. Clients add the polling delay when following these times.
 - `x-proxy-estimated-actuals-times-utc` — comma-separated estimated-actuals collection times in UTC.
 
 > In other words: `cron` mode is driven by the cron headers and fixed delay, while `daylight` and `all_day` are driven by the time-slot and adaptive polling headers rather than a fixed cron expression.
